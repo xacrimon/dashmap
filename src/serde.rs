@@ -6,6 +6,19 @@ use serde::de::{Deserialize, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde::Deserializer;
 
+/// Caps a size hint to at most 1 MiB of preallocation, like serde's own
+/// collection impls, since the hint can come from untrusted input
+/// (e.g. a length prefix) and must not drive an unbounded allocation
+/// before any entry is read.
+fn cautious_size_hint<T>(hint: Option<usize>) -> usize {
+    const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
+
+    match core::mem::size_of::<T>() {
+        0 => 0,
+        size => hint.unwrap_or(0).min(MAX_PREALLOC_BYTES / size),
+    }
+}
+
 pub struct DashMapVisitor<K, V, S> {
     marker: PhantomData<fn() -> DashMap<K, V, S>>,
 }
@@ -38,8 +51,10 @@ where
     where
         M: MapAccess<'de>,
     {
-        let map =
-            DashMap::with_capacity_and_hasher(access.size_hint().unwrap_or(0), Default::default());
+        let map = DashMap::with_capacity_and_hasher(
+            cautious_size_hint::<(K, V)>(access.size_hint()),
+            Default::default(),
+        );
 
         while let Some((key, value)) = access.next_entry()? {
             map.insert(key, value);
@@ -114,8 +129,10 @@ where
     where
         M: SeqAccess<'de>,
     {
-        let map =
-            DashSet::with_capacity_and_hasher(access.size_hint().unwrap_or(0), Default::default());
+        let map = DashSet::with_capacity_and_hasher(
+            cautious_size_hint::<K>(access.size_hint()),
+            Default::default(),
+        );
 
         while let Some(key) = access.next_element()? {
             map.insert(key);
@@ -200,4 +217,118 @@ impl<'a, V: Hash + Eq + Serialize> Serialize for setref::multiple::RefMulti<'a, 
 
 impl<'a, V: Hash + Eq + Serialize> Serialize for setref::one::Ref<'a, V> {
     serialize_impl! {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::{self, DeserializeSeed};
+
+    struct FakeMapAccess {
+        hint: usize,
+    }
+
+    impl<'de> MapAccess<'de> for FakeMapAccess {
+        type Error = de::value::Error;
+
+        fn next_key_seed<K>(&mut self, _seed: K) -> Result<Option<K::Value>, Self::Error>
+        where
+            K: DeserializeSeed<'de>,
+        {
+            Ok(None)
+        }
+
+        fn next_value_seed<V>(&mut self, _seed: V) -> Result<V::Value, Self::Error>
+        where
+            V: DeserializeSeed<'de>,
+        {
+            unreachable!("no entries")
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            Some(self.hint)
+        }
+    }
+
+    struct FakeSeqAccess {
+        hint: usize,
+    }
+
+    impl<'de> SeqAccess<'de> for FakeSeqAccess {
+        type Error = de::value::Error;
+
+        fn next_element_seed<T>(&mut self, _seed: T) -> Result<Option<T::Value>, Self::Error>
+        where
+            T: DeserializeSeed<'de>,
+        {
+            Ok(None)
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            Some(self.hint)
+        }
+    }
+
+    #[test]
+    fn visit_map_does_not_preallocate_from_untrusted_size_hint() {
+        // A size hint comes from the input (e.g. a length prefix), so it must
+        // not drive an unbounded preallocation before any entry is read.
+        // See https://github.com/xacrimon/dashmap/issues/339
+        let map = DashMapVisitor::<String, String, std::collections::hash_map::RandomState>::new()
+            .visit_map(FakeMapAccess { hint: 1_000_000 })
+            .unwrap();
+        assert!(map.is_empty());
+        assert!(
+            map.capacity() <= 100_000,
+            "capacity {} was preallocated from the size hint",
+            map.capacity()
+        );
+    }
+
+    #[test]
+    fn visit_seq_does_not_preallocate_from_untrusted_size_hint() {
+        let set = DashSetVisitor::<String, std::collections::hash_map::RandomState>::new()
+            .visit_seq(FakeSeqAccess { hint: 1_000_000 })
+            .unwrap();
+        assert!(set.is_empty());
+        assert!(
+            set.capacity() <= 200_000,
+            "capacity {} was preallocated from the size hint",
+            set.capacity()
+        );
+    }
+
+    #[test]
+    fn cautious_size_hint_bounds() {
+        assert_eq!(cautious_size_hint::<(String, String)>(None), 0);
+        assert_eq!(cautious_size_hint::<(String, String)>(Some(0)), 0);
+        assert_eq!(cautious_size_hint::<(String, String)>(Some(3)), 3);
+        assert_eq!(
+            cautious_size_hint::<(String, String)>(Some(usize::MAX)),
+            1024 * 1024 / core::mem::size_of::<(String, String)>()
+        );
+        assert_eq!(cautious_size_hint::<()>(Some(usize::MAX)), 0);
+    }
+
+    #[test]
+    fn visit_map_still_reads_entries() {
+        let access = de::value::MapDeserializer::<_, de::value::Error>::new(
+            [("a".to_string(), 1), ("b".to_string(), 2)].into_iter(),
+        );
+        let map = DashMap::<String, i32>::deserialize(access).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(*map.get("a").unwrap(), 1);
+        assert_eq!(*map.get("b").unwrap(), 2);
+    }
+
+    #[test]
+    fn visit_seq_still_reads_entries() {
+        let access = de::value::SeqDeserializer::<_, de::value::Error>::new(
+            ["a".to_string(), "b".to_string()].into_iter(),
+        );
+        let set = DashSet::<String>::deserialize(access).unwrap();
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("a"));
+        assert!(set.contains("b"));
+    }
 }
