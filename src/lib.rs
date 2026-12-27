@@ -291,7 +291,29 @@ impl<'a, K: 'a + Eq + Hash, V: 'a, S: BuildHasher + Clone> DashMap<K, V, S> {
         self.hash_u64(item) as usize
     }
 
-    fn hash_u64<T: Hash>(&self, item: &T) -> u64 {
+    /// Hash an item with this map's hasher, retaining all 64 bits.
+    ///
+    /// When using the `raw-api` feature, pass the full hash to the table
+    /// inside the shard. Only shard selection uses a `usize`, which may
+    /// truncate the hash on 32-bit targets.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "raw-api")]
+    /// # {
+    /// use dashmap::DashMap;
+    ///
+    /// let map = DashMap::new();
+    /// map.insert(String::from("key"), 42);
+    /// let key = "key";
+    /// let hash = map.hash_u64(key);
+    /// let shard = map.shards()[map.determine_shard(hash as usize)].read();
+    /// let entry = shard.find(hash, |(k, _)| k == key);
+    /// assert_eq!(entry.map(|(_, value)| *value), Some(42));
+    /// # }
+    /// ```
+    pub fn hash_u64<T: Hash + ?Sized>(&self, item: &T) -> u64 {
         let mut hasher = self.hasher.build_hasher();
 
         item.hash(&mut hasher);
