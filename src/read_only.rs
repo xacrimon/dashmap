@@ -120,10 +120,43 @@ impl<'a, K: 'a + Eq + Hash, V: 'a, S: BuildHasher + Clone> ReadOnlyView<K, V, S>
             /// ```
             /// use dashmap::DashMap;
             ///
-            /// let map = DashMap::<(), ()>::new().into_read_only();
+            /// let mut map = DashMap::<(), ()>::new().into_read_only();
             /// println!("Amount of shards: {}", map.shards().len());
             /// ```
-            pub fn shards(&self) -> &[CachePadded<RwLock<HashMap<K, V>>>] {
+            ///
+            /// Writable shard access requires exclusive access to the view, so it cannot
+            /// overlap with references returned by `get` or the read-only iterators.
+            ///
+            /// ```compile_fail
+            /// use dashmap::DashMap;
+            ///
+            /// let map = DashMap::<u32, String>::new();
+            /// map.insert(1, String::from("one"));
+            /// let mut view = map.into_read_only();
+            /// let value = view.get(&1).unwrap();
+            /// for shard in view.shards() {
+            ///     shard.write().clear();
+            /// }
+            /// assert_eq!(value, "one");
+            /// ```
+            ///
+            /// The same restriction applies when shard access is borrowed first.
+            ///
+            /// ```compile_fail
+            /// use dashmap::DashMap;
+            ///
+            /// let map = DashMap::<u32, String>::new();
+            /// map.insert(1, String::from("one"));
+            /// let mut view = map.into_read_only();
+            /// let shards = view.shards();
+            /// let mut entries = view.iter();
+            /// let (_, value) = entries.next().unwrap();
+            /// for shard in shards {
+            ///     shard.write().clear();
+            /// }
+            /// assert_eq!(value, "one");
+            /// ```
+            pub fn shards(&mut self) -> &[CachePadded<RwLock<HashMap<K, V>>>] {
                 &self.map.shards
             }
         } else {
@@ -175,6 +208,31 @@ mod tests {
         assert_eq!(new_map.len(), map.len());
 
         assert_eq!(new_map.capacity(), map.capacity());
+    }
+
+    #[cfg(feature = "raw-api")]
+    #[test]
+    fn test_shards_after_read_only_borrows_end() {
+        let mut view = construct_sample_map().into_read_only();
+
+        {
+            assert_eq!(view.get(&1).unwrap(), "one");
+            assert_eq!(view.get_key_value(&10).unwrap().1, "ten");
+            assert_eq!(view.iter().count(), 4);
+            assert_eq!(view.keys().count(), 4);
+            assert_eq!(view.values().count(), 4);
+        }
+
+        for shard in view.shards() {
+            shard.write().clear();
+        }
+
+        assert!(view.is_empty());
+        assert!(view.get(&1).is_none());
+
+        let map = view.into_inner();
+        map.insert(2, "two".to_string());
+        assert_eq!(map.get(&2).unwrap().value(), "two");
     }
 
     #[test]
